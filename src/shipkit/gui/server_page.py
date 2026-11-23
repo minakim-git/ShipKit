@@ -16,11 +16,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
-from PySide6.QtCore import QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QMenu, QProgressBar,
-    QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QSplitter, QTabBar, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from shipkit import remote
@@ -245,18 +245,17 @@ class ServerPage(QWidget):
         self.term_card.body = QVBoxLayout(self.term_card)
         self.term_card.body.setContentsMargins(0, 0, 0, 0)
         self.term_card.body.setSpacing(8)
-        self.term_tabs = QTabWidget()              # 탭마다 셸 하나. 로그 따라가기는 '로그' 탭에서 돌아 명령 탭을 막지 않는다
+        self.new_tab_btn = button("+", "ghost")    # 마지막 탭 바로 오른쪽에 붙는다 (브라우저처럼)
+        self.new_tab_btn.setFixedSize(26, 22)
+        self.new_tab_btn.setToolTip("터미널 탭 더 열기 (셸 하나 더). 로그를 따라가면서 명령을 칠 때")
+        self.new_tab_btn.clicked.connect(lambda: self.new_tab())
+        self.term_tabs = TermTabs(self.new_tab_btn)   # 탭마다 셸 하나. 로그 따라가기는 '로그' 탭에서 돌아 명령 탭을 막지 않는다
         self.term_tabs.setObjectName("termTabs")
         self.term_tabs.setDocumentMode(True)
         self.term_tabs.setTabsClosable(True)
         self.term_tabs.setMovable(True)
         self.term_tabs.tabCloseRequested.connect(self.close_tab)
         self.term_tabs.currentChanged.connect(self._tab_changed)
-        self.new_tab_btn = button("+", "ghost")
-        self.new_tab_btn.setFixedSize(28, 24)
-        self.new_tab_btn.setToolTip("터미널 탭 더 열기 (셸 하나 더). 로그를 따라가면서 명령을 칠 때")
-        self.new_tab_btn.clicked.connect(lambda: self.new_tab())
-        self.term_tabs.setCornerWidget(self.new_tab_btn, Qt.Corner.TopRightCorner)
         self.term_card.body.addWidget(self.term_tabs, 1)
         self._add_tab()
 
@@ -1088,6 +1087,46 @@ class ServerPage(QWidget):
             self.navigate(folder)
 
         self._run("지우는", work, done)
+
+
+class _PlusTabBar(QTabBar):
+    """[+] 단추를 마지막 탭 바로 오른쪽에 두는 탭 줄 (탭이 늘면 같이 밀려난다)."""
+
+    def __init__(self, plus: QWidget):
+        super().__init__()
+        self.plus = plus
+        plus.setParent(self)
+        self.setExpanding(False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        s = super().sizeHint()
+        s.setWidth(s.width() + self.plus.width() + 8)
+        return s
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        s = super().minimumSizeHint()
+        s.setWidth(s.width() + self.plus.width() + 8)
+        return s
+
+    def tabLayoutChange(self) -> None:  # noqa: N802
+        super().tabLayoutChange()
+        self._place()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place()
+
+    def _place(self) -> None:
+        n = self.count()
+        x = self.tabRect(n - 1).right() + 4 if n else 2
+        self.plus.move(x, max(0, (self.height() - self.plus.height()) // 2))
+        self.plus.raise_()
+
+
+class TermTabs(QTabWidget):
+    def __init__(self, plus: QWidget):
+        super().__init__()
+        self.setTabBar(_PlusTabBar(plus))
 
 
 class TermTab(QWidget):
