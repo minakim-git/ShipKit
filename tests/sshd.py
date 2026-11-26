@@ -17,7 +17,11 @@ from typing import List, Optional
 
 import paramiko
 from paramiko import SFTPAttributes, SFTPHandle, SFTPServer, SFTPServerInterface
+from paramiko.kex_group14 import KexGroup14SHA256
+from paramiko.primes import ModulusPack
 from paramiko.sftp import SFTP_FAILURE, SFTP_NO_SUCH_FILE, SFTP_OK
+
+from shipkit.legacy_ssh import LegacyRSAKey, LegacyTransport
 
 LOGIN_PW = "login-pw"
 SUDO_PW = "sudo-pw"
@@ -137,6 +141,11 @@ class FakeSSHServer:
         self.pty_sizes: List[tuple] = []   # 셸(pty) 크기 요청 기록 (열, 줄)
         self.envs: dict = {}            # 셸 채널의 env 요청 (이름 → 값)
         self.shell_cwd = home.as_posix()   # 가짜 셸의 현재 폴더 (cd 로 바뀜; 셸 PID 는 4321 로 흉내)
+        # 구버전 OpenSSH(7.2 미만) 흉내: 키 교환 목록을 주면 호스트 키는 ssh-rsa(SHA-1 서명)만, RSA 로그인 서명도 ssh-rsa 만,
+        # server-sig-algs 를 보내지 않는다. None 이면 보통(paramiko 기본) 서버
+        self.legacy_kex: Optional[tuple] = None
+        self.authorized_key: Optional[paramiko.PKey] = None   # 공개키 로그인을 받을 키 (None 이면 비밀번호만)
+        self.send_sig_algs = True       # False 면 보통 서버도 server-sig-algs 를 보내지 않는다
         self.honor_env = True           # False 면 명령 앞의 LC_ALL=C 를 무시한다 (번역된 질문을 그대로 내는 서버)
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
@@ -155,14 +164,30 @@ class FakeSSHServer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            t = paramiko.Transport(conn)
-            t.add_server_key(self.key)
+            if self.legacy_kex:
+                t = _OldServerTransport(conn, server_sig_algs=False)
+                t._preferred_kex = self.legacy_kex
+                t._modulus_pack = _MODULI       # group-exchange 에 줄 소수 (실제 서버의 /etc/ssh/moduli)
+                t.add_server_key(LegacyRSAKey(key=self.key.key))
+            else:
+                t = paramiko.Transport(conn, server_sig_algs=self.send_sig_algs)
+                t.add_server_key(self.key)
             _SFTP.home = self.home.as_posix()
             t.set_subsystem_handler("sftp", SFTPServer, _SFTP)
             try:
                 t.start_server(server=_Server(self))
             except Exception:
                 continue
+
+
+_MODULI = ModulusPack()
+_MODULI.pack = {2048: [(KexGroup14SHA256.G, KexGroup14SHA256.P)]}
+
+
+class _OldServerTransport(LegacyTransport):
+    """OpenSSH 7.2 미만 서버: rsa-sha2-* 를 모른다 (호스트 키·로그인 서명 모두 ssh-rsa 만)."""
+    _preferred_keys = ("ssh-rsa",)
+    _preferred_pubkeys = ("ssh-rsa", "ssh-ed25519")
 
 
 class _Server(paramiko.ServerInterface):
@@ -173,7 +198,11 @@ class _Server(paramiko.ServerInterface):
         return paramiko.AUTH_SUCCESSFUL if password == LOGIN_PW else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "password,publickey" if self.owner.authorized_key is not None else "password"
+
+    def check_auth_publickey(self, username, key):
+        ok = self.owner.authorized_key is not None and key.asbytes() == self.owner.authorized_key.asbytes()
+        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
 
     def check_channel_request(self, kind, chanid):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED

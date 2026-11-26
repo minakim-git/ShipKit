@@ -2,7 +2,9 @@
 from datetime import datetime
 from pathlib import Path
 
+import logging
 import shlex
+from dataclasses import replace
 
 import pytest
 
@@ -61,6 +63,10 @@ def test_servers_config():
     assert prod.branch == "release/1.0" and dev.branch == ""
     assert prod.log_file == "/var/log/app/catalina.out" and dev.log_file == ""
     assert remote.tail_command(prod) == "tail -n 200 -F /var/log/app/catalina.out"
+    assert dev.legacy_ssh is False and prod.legacy_ssh is False                 # 예전 설정 파일: 키가 없으면 끔
+    old = parse_config({"projects": {"a": dict(base, servers=[
+        {"name": "개발", "host": "222.121.60.121", "port": 1979, "user": "harami", "legacy_ssh": True}])}}).project("a")
+    assert old.servers[0].legacy_ssh is True
     win = ServerProfile(name="w", host="h", user="u", server_os="windows", log_file="D:/tomcat/logs/catalina.out")
     assert remote.tail_command(win) == "Get-Content -Path 'D:\\tomcat\\logs\\catalina.out' -Tail 200 -Wait"
     for bad, msg in [({"name": "x", "host": "h"}, "user"), ({"name": "x", "host": "h", "user": "u", "auth": "key"}, "key_file"),
@@ -764,6 +770,134 @@ def test_login_failure(sshd, tmp_path):
     unknown = tmp_path / "empty_known_hosts"                            # 지문을 확인하지 않은 서버에는 접속하지 않음
     with pytest.raises(remote.RemoteError):
         remote.SSHConnection(p, remote.Secrets(login=LOGIN_PW), unknown)
+
+
+# ---------------------------------------------------------------------- 레거시 SSH 호환 (구버전 OpenSSH)
+OLD_OPENSSH_KEX = ("diffie-hellman-group-exchange-sha256", "diffie-hellman-group-exchange-sha1",
+                   "diffie-hellman-group14-sha1")   # 222.121.60.121 같은 서버 (group1-sha1 은 우리가 안 씀)
+
+
+def write_rsa_key(path: Path, passphrase: str = ""):
+    """테스트용 OpenSSH 형식 RSA 개인 키 파일. 반환: (경로, paramiko 키)."""
+    import paramiko
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    encryption = (serialization.BestAvailableEncryption(passphrase.encode()) if passphrase
+                  else serialization.NoEncryption())
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    path.write_bytes(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, encryption))
+    return path, paramiko.RSAKey(key=private)
+
+
+def test_legacy_algorithms_only_for_legacy_transport():
+    """레거시 Transport 는 기본 목록 뒤에 SHA-1 을 덧붙일 뿐, paramiko 기본 Transport·RSAKey 는 그대로다."""
+    import paramiko
+    from shipkit import legacy_ssh
+    T, L = paramiko.Transport, legacy_ssh.LegacyTransport
+    assert L._preferred_keys[:len(T._preferred_keys)] == T._preferred_keys and L._preferred_keys[-1] == "ssh-rsa"
+    assert L._preferred_kex[:len(T._preferred_kex)] == T._preferred_kex          # gex-sha256 등 SHA-2 가 늘 먼저
+    kex = list(L._preferred_kex)
+    assert kex.index("diffie-hellman-group-exchange-sha256") < kex.index("diffie-hellman-group14-sha1") \
+        < kex.index("diffie-hellman-group-exchange-sha1")
+    assert "diffie-hellman-group1-sha1" not in kex and "ssh-dss" not in L._preferred_keys
+    assert T._key_info.get("ssh-rsa") is not legacy_ssh.LegacyRSAKey
+    assert T._kex_info.get("diffie-hellman-group14-sha1") is not legacy_ssh.KexGroup14SHA1
+    assert paramiko.RSAKey.HASHES is not legacy_ssh.LegacyRSAKey.HASHES
+    assert remote._transport_class(ServerProfile("개발", "h", "u")) is T
+    assert remote._transport_class(ServerProfile("개발", "h", "u", legacy_ssh=True)) is L
+
+
+def test_load_key(tmp_path):
+    """키 파일은 직접 읽어 넘긴다: 레거시면 RSA 만 ssh-rsa 서명용 키로, 암호 없는 키에 암호가 와도 그냥 읽는다."""
+    import paramiko
+    from shipkit.legacy_ssh import LegacyRSAKey
+    rsa_file, _ = write_rsa_key(tmp_path / "id_rsa")
+    ed_file = write_ssh_key(tmp_path / "id_ed25519")
+    plain = ServerProfile("개발", "h", "u", auth="key", key_file=str(rsa_file))
+    legacy = replace(plain, legacy_ssh=True)
+    assert type(remote._load_key(plain, remote.Secrets())) is paramiko.RSAKey
+    assert type(remote._load_key(plain, remote.Secrets(login="필요없음"))) is paramiko.RSAKey
+    key = remote._load_key(legacy, remote.Secrets())
+    assert isinstance(key, LegacyRSAKey) and key.get_name() == "ssh-rsa"
+    assert type(remote._load_key(replace(legacy, key_file=str(ed_file)), remote.Secrets())) is paramiko.Ed25519Key
+
+
+def _agreed_kex(caplog) -> list:
+    """paramiko 가 남긴 'Kex: 이름' 기록 (합의한 키 교환)."""
+    return [r.getMessage()[5:] for r in caplog.records if r.getMessage().startswith("Kex: ")]
+
+
+def test_old_openssh_needs_legacy_option(sshd, tmp_path, caplog):
+    """ssh-rsa 호스트 키만 내는 구버전 서버: 옵션을 끄면 안내와 함께 실패, 켜면 gex-sha256 으로 접속해 RSA 키로 로그인한다."""
+    sshd.legacy_kex = OLD_OPENSSH_KEX
+    key_file, key = write_rsa_key(tmp_path / "id_rsa", "키암호")
+    sshd.authorized_key = key
+    known = tmp_path / "known_hosts"
+    off = _profile(sshd, auth="key", key_file=str(key_file))
+    with pytest.raises(remote.RemoteError, match="no acceptable host key") as e:
+        remote.check_host_key(off, known)
+    assert "레거시 SSH 호환" in str(e.value) and "켜 보세요" in str(e.value)
+
+    on = _profile(sshd, auth="key", key_file=str(key_file), legacy_ssh=True)
+    status = remote.check_host_key(on, known)
+    assert status.state == "new" and status.key_type == "ssh-rsa"
+    remote.remember_host_key(on, status, known)
+    assert remote.check_host_key(on, known).state == "known"
+    assert "ssh-rsa" in known.read_text(encoding="utf-8")                      # 일반 OpenSSH known_hosts 와 같은 형식
+
+    caplog.set_level(logging.DEBUG, logger="paramiko.transport")
+    caplog.clear()
+    conn = remote.SSHConnection(on, remote.Secrets(login="키암호"), known)
+    try:
+        t = conn.client.get_transport()
+        assert t.host_key_type == "ssh-rsa" and "diffie-hellman-group-exchange-sha256" in _agreed_kex(caplog)
+        assert t._agreed_pubkey_algorithm == "ssh-rsa"                         # server-sig-algs 가 없어 SHA-1 서명으로
+        (sshd.home / "a.txt").write_text("hi", encoding="utf-8")
+        assert conn.read_file(f"{conn.home()}/a.txt") == b"hi"                  # SFTP 도 된다
+    finally:
+        conn.close()
+    with pytest.raises(remote.RemoteAuthError, match="키 암호"):              # 키 암호가 틀림 -> 다시 묻게
+        remote.SSHConnection(on, remote.Secrets(login="틀림"), known)
+    with pytest.raises(remote.RemoteError, match="키 파일이 없습니다"):
+        remote.SSHConnection(replace(on, key_file=str(tmp_path / "nope")), remote.Secrets(), known)
+    # 비밀번호 로그인도 된다
+    conn = remote.SSHConnection(replace(on, auth="password", key_file=None), remote.Secrets(login=LOGIN_PW), known)
+    conn.close()
+
+
+def test_legacy_sha1_only_kex_and_still_incompatible(sshd, tmp_path, caplog):
+    """SHA-1 키 교환만 아는 서버는 group14-sha1 로, 레거시를 켜도 맞는 게 없으면 서버 설정을 보라고 안내한다."""
+    sshd.legacy_kex = ("diffie-hellman-group-exchange-sha1", "diffie-hellman-group14-sha1")
+    known = tmp_path / "known_hosts"
+    on = _profile(sshd, legacy_ssh=True)
+    remote.remember_host_key(on, remote.check_host_key(on, known), known)
+    caplog.set_level(logging.DEBUG, logger="paramiko.transport")
+    caplog.clear()
+    remote.SSHConnection(on, remote.Secrets(login=LOGIN_PW), known).close()
+    assert set(_agreed_kex(caplog)) == {"diffie-hellman-group14-sha1"}
+    with pytest.raises(remote.RemoteError, match="no acceptable kex") as e:
+        remote.check_host_key(_profile(sshd), known)
+    assert "켜 보세요" in str(e.value)
+    sshd.legacy_kex = ("diffie-hellman-group1-sha1",)                          # 1024비트: 레거시로도 쓰지 않음
+    with pytest.raises(remote.RemoteError, match="sshd_config"):
+        remote.check_host_key(on, known)
+
+
+def test_rsa_login_failure_hints_legacy_when_no_server_sig_algs(sshd, tmp_path):
+    """server-sig-algs 를 보내지 않는 서버에서 키 로그인이 실패하면 레거시 호환을 안내한다 (보내는 서버면 안내하지 않음)."""
+    key_file, _ = write_rsa_key(tmp_path / "id_rsa")
+    _, other = write_rsa_key(tmp_path / "other")
+    sshd.authorized_key = other                                                 # 등록되지 않은 키로 접속
+    p = _profile(sshd, auth="key", key_file=str(key_file))
+    known = tmp_path / "known_hosts"
+    remote.remember_host_key(p, remote.check_host_key(p, known), known)
+    with pytest.raises(remote.RemoteAuthError) as e:
+        remote.SSHConnection(p, remote.Secrets(), known)
+    assert "레거시" not in str(e.value)
+    sshd.send_sig_algs = False
+    with pytest.raises(remote.RemoteAuthError) as e:
+        remote.SSHConnection(p, remote.Secrets(), known)
+    assert "server-sig-algs" in str(e.value) and "레거시 SSH 호환" in str(e.value)
 
 
 def test_parse_cwd_output():

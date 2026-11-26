@@ -97,6 +97,10 @@ class ServersTab(QWidget):
         self.srv_auth.addItem("비밀번호", "password")
         self.srv_auth.addItem("SSH 키 파일", "key")
         self.srv_key = PathField(folder=False, placeholder="개인 키 파일 (예: C:/Users/me/.ssh/id_ed25519)")
+        self.srv_legacy = QCheckBox("레거시 SSH 호환 (구버전 서버: ssh-rsa·SHA-1 허용)")
+        self.srv_legacy.setToolTip("OpenSSH 7.2 미만 구버전 서버에 접속할 때만 켭니다. 이 서버에만 ssh-rsa 호스트 키·서명과\n"
+                                   "SHA-1 키 교환을 허용합니다 (서버가 SHA-2 를 알면 늘 그쪽을 먼저 씁니다).\n"
+                                   "'Incompatible ssh peer' 로 연결 시험이 실패할 때 켜 보세요. 보안 수준이 낮아지므로 다른 서버는 끈 채로 두세요.")
         self.srv_upload = QLineEdit()
         self.srv_upload.setPlaceholderText("~/deploy   (이 아래에 날짜 폴더로 올립니다)")
         self.srv_mode = QComboBox()
@@ -157,7 +161,7 @@ class ServersTab(QWidget):
                                           "(MR 없이 만든 패키지는 패키지 이름), 파일 목록은 '파일: a, b, …' 한 줄 (15개까지).\n"
                                           "되돌리기 알림에는 붙지 않습니다.")
         for text, widget in (("이름", self.srv_name), ("호스트", self.srv_host), ("포트", self.srv_port),
-                             ("접속 계정", self.srv_user), ("인증", self.srv_auth), ("키 파일", self.srv_key),
+                             ("접속 계정", self.srv_user), ("인증", self.srv_auth), ("키 파일", self.srv_key), ("", self.srv_legacy),
                              ("올릴 위치", self.srv_upload), ("실행 계정", self.srv_mode), ("계정 이름", self.srv_run_as),
                              ("전환 방법", self.srv_run_with), ("", self.srv_run_password), ("", self.srv_chown),
                              ("서버 배포 경로", self.srv_path), ("배포 브랜치", self.srv_branch), ("로그 파일", self.srv_log),
@@ -209,6 +213,7 @@ class ServersTab(QWidget):
         self.srv_port.valueChanged.connect(self._server_edited)
         self.srv_run_password.toggled.connect(self._server_edited)
         self.srv_chown.toggled.connect(self._server_edited)
+        self.srv_legacy.toggled.connect(self._server_edited)
 
     def load(self, servers: List[Dict[str, Any]], note: str = "") -> None:
         """서버 목록을 채운다. note 는 팀 공유 값을 쓰고 있을 때의 안내 (빈 글이면 숨김)."""
@@ -239,6 +244,7 @@ class ServersTab(QWidget):
         self.srv_user.setText(str(s.get("user", "")))
         self._select(self.srv_auth, s.get("auth") or "password")
         self.srv_key.setText(str(s.get("key_file", "")))
+        self.srv_legacy.setChecked(bool(s.get("legacy_ssh")))
         self.srv_upload.setText(str(s.get("upload_dir", "")))
         self._select(self.srv_mode, "other" if s.get("run_as") else "")
         self.srv_run_as.setText(str(s.get("run_as", "")))
@@ -306,6 +312,8 @@ class ServersTab(QWidget):
         if self.srv_auth.currentData() == "key":
             d["auth"] = "key"
             d["key_file"] = self.srv_key.text()
+        if self.srv_legacy.isChecked():   # 켰을 때만 저장 (없으면 끔: 예전 설정 파일과 같음)
+            d["legacy_ssh"] = True
         if self.srv_upload.text().strip():
             d["upload_dir"] = self.srv_upload.text().strip()
         if self.srv_mode.currentData() == "other":

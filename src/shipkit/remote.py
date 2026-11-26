@@ -81,6 +81,37 @@ def fingerprint(key) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
 
 
+LEGACY_SSH_HINT = "서버 연결 설정에서 '레거시 SSH 호환'을 켜 보세요 (OpenSSH 7.2 미만 구버전 서버: ssh-rsa·SHA-1 허용)."
+
+
+def _transport_class(profile: ServerProfile):
+    """이 서버에 쓸 paramiko Transport. 레거시 SSH 호환을 켠 서버만 SHA-1 알고리즘을 덧붙인 것을 쓴다."""
+    if profile.legacy_ssh:
+        from shipkit.legacy_ssh import LegacyTransport
+        return LegacyTransport
+    import paramiko
+    return paramiko.Transport
+
+
+def _is_negotiation_failure(e: Exception) -> bool:
+    """알고리즘 협상 실패(호스트 키·키 교환·암호·MAC 이 서버와 하나도 안 맞음)인지."""
+    import paramiko
+    peer = getattr(paramiko, "IncompatiblePeer", None)
+    return (peer is not None and isinstance(e, peer)) or str(e).startswith("Incompatible ssh")
+
+
+def ssh_error_text(profile: ServerProfile, prefix: str, e: Exception) -> str:
+    """paramiko 오류 문구. 알고리즘 협상 실패면 무엇을 해 볼지 덧붙인다."""
+    text = f"{prefix}: {e}"
+    if _is_negotiation_failure(e):
+        if profile.legacy_ssh:
+            text += ("\n레거시 SSH 호환을 켜도 이 서버와 맞는 알고리즘이 없습니다. "
+                     "서버의 SSH 설정(sshd_config 의 HostKeyAlgorithms·KexAlgorithms·Ciphers·MACs)을 확인하세요.")
+        else:
+            text += "\n이 서버의 SSH 가 오래되어 쓸 수 있는 알고리즘이 맞지 않습니다. " + LEGACY_SSH_HINT
+    return text
+
+
 def check_host_key(profile: ServerProfile, path: Optional[Path] = None) -> HostKeyStatus:
     """로그인 없이 서버 지문만 받아 기억한 것과 비교한다."""
     import paramiko
@@ -89,12 +120,12 @@ def check_host_key(profile: ServerProfile, path: Optional[Path] = None) -> HostK
         sock = socket.create_connection((profile.host, profile.port), timeout=CONNECT_TIMEOUT)
     except OSError as e:
         raise RemoteError(f"{profile.host}:{profile.port} 에 연결하지 못했습니다: {e}") from e
-    transport = paramiko.Transport(sock)
+    transport = _transport_class(profile)(sock)
     try:
         transport.start_client(timeout=CONNECT_TIMEOUT)
         key = transport.get_remote_server_key()
     except paramiko.SSHException as e:
-        raise RemoteError(f"SSH 연결을 시작하지 못했습니다: {e}") from e
+        raise RemoteError(ssh_error_text(profile, "SSH 연결을 시작하지 못했습니다", e)) from e
     finally:
         transport.close()
     known = paramiko.HostKeys()
@@ -339,6 +370,32 @@ def key_needs_passphrase(key_file: str) -> bool:
     return False
 
 
+def _load_key(profile: ServerProfile, secrets: Secrets):
+    """접속에 쓸 개인 키 (키 종류는 파일을 보고 정한다). 레거시 SSH 호환 서버면 RSA 키가 ssh-rsa 서명도 하게 한다.
+    paramiko 의 key_filename 은 키 종류를 RSA·ECDSA·Ed25519 순으로 돌아가며 시도해, RSA 키로 로그인이 거절돼도
+    마지막 시도의 'Invalid key' 를 내므로 직접 읽어 pkey 로 넘긴다. 키 암호가 없거나 틀리면 RemoteAuthError."""
+    import paramiko
+    key_file = profile.key_file or ""
+    path = Path(key_file).expanduser()
+    passphrase = secrets.login.encode("utf-8") if secrets.login else None   # paramiko 5 는 bytes 만 받는다
+    try:
+        try:
+            key = paramiko.PKey.from_path(path, passphrase)   # 두 번째 인자: 3.x passphrase / 5.x password
+        except TypeError as e:   # 암호 없는 키에 암호를 주면 cryptography 가 거절한다 (예전 key_filename 은 그냥 무시)
+            if passphrase is None or "not encrypted" not in str(e):
+                raise
+            key = paramiko.PKey.from_path(path, None)
+    except FileNotFoundError as e:
+        raise RemoteError(f"SSH 키 파일이 없습니다: {key_file}") from e
+    except (paramiko.SSHException, ValueError, TypeError) as e:
+        # 암호가 없거나 틀림: paramiko 는 PasswordRequiredException(SSHException)·ValueError·TypeError 중 하나를 낸다
+        raise RemoteAuthError(f"SSH 키 파일을 열지 못했습니다 ({key_file}). 키 암호를 확인하세요: {e}") from e
+    if profile.legacy_ssh:
+        from shipkit.legacy_ssh import legacy_key
+        key = legacy_key(key)
+    return key
+
+
 class SSHConnection:
     """paramiko 로 접속한 서버. 서버 지문은 known_hosts 에 있어야 한다 (check_host_key → remember_host_key).
 
@@ -358,17 +415,27 @@ class SSHConnection:
         if path.is_file():
             self.client.load_host_keys(str(path))
         self.client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        kwargs = {"password": secrets.login} if profile.auth == "password" else {
-            "key_filename": str(Path(profile.key_file).expanduser()), "passphrase": secrets.login}
+        kwargs: Dict[str, Any] = ({"password": secrets.login} if profile.auth == "password" else
+                                  {"pkey": _load_key(profile, secrets)})
+        if profile.legacy_ssh:   # 구버전 서버: SHA-1 알고리즘을 덧붙인 Transport
+            kwargs["transport_factory"] = _transport_class(profile)
         try:
             self.client.connect(profile.host, port=profile.port, username=profile.user, timeout=CONNECT_TIMEOUT,
                                 allow_agent=False, look_for_keys=False, **kwargs)
         except paramiko.AuthenticationException as e:
-            raise RemoteAuthError(f"{profile.address} 로그인에 실패했습니다. 계정·비밀번호(또는 키)를 확인하세요.") from e
+            text = f"{profile.address} 로그인에 실패했습니다. 계정·비밀번호(또는 키)를 확인하세요."
+            transport = self.client.get_transport()
+            if (isinstance(kwargs.get("pkey"), paramiko.RSAKey) and not profile.legacy_ssh and transport is not None
+                    and not transport.server_extensions.get("server-sig-algs")):
+                # 구버전 서버는 RSA SHA-2 서명을 모르는데 server-sig-algs 를 안 보내 paramiko 가 SHA-2 로 서명한다
+                text += ("\n서버가 받을 수 있는 서명 방식(server-sig-algs)을 알려 주지 않았습니다. "
+                         "RSA 키 서명(SHA-2)을 모르는 구버전 서버일 수 있습니다. " + LEGACY_SSH_HINT)
+            self.client.close()
+            raise RemoteAuthError(text) from e
         except paramiko.BadHostKeyException as e:
             raise RemoteError(f"{profile.host} 의 서버 지문이 기억한 것과 다릅니다. 접속하지 않았습니다.") from e
         except paramiko.SSHException as e:
-            raise RemoteError(f"{profile.address} 접속 실패: {e}") from e
+            raise RemoteError(ssh_error_text(profile, f"{profile.address} 접속 실패", e)) from e
         except OSError as e:
             raise RemoteError(f"{profile.host}:{profile.port} 에 연결하지 못했습니다: {e}") from e
         self._sftp = None

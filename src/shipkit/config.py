@@ -254,6 +254,7 @@ class ServerProfile:
     branch: str = ""                    # 이 서버에 배포할 브랜치 (비우면 확인하지 않음). 점검 띠·서버 반영에서 다르면 경고
     log_file: str = ""                  # 서버 로그 파일 (예: /opt/tomcat/logs/catalina.out). 완료 화면 [로그 보기]·서버 화면 [로그 따라가기]
     health: Optional[HealthConfig] = None   # 반영 뒤 이 PC 에서 URL·포트로 서비스가 살아 있는지 확인 (비우면 하지 않음)
+    legacy_ssh: bool = False            # 구버전 OpenSSH(7.2 미만) 호환: 이 서버에만 ssh-rsa·SHA-1 키 교환을 허용 (legacy_ssh.py)
 
     @property
     def address(self) -> str:
@@ -781,7 +782,7 @@ def parse_servers(raw: Any, where: str, server_os: str) -> List[ServerProfile]:
             run_password=bool(item.get("run_password", False)), chown=bool(item.get("chown", False)),
             server_path=_parse_server_path(path, at, server_os) if path else None, server_os=server_os,
             notify=_parse_notify(item.get("notify"), at), branch=branch, log_file=log_file,
-            health=_parse_health(item.get("health"), at),
+            health=_parse_health(item.get("health"), at), legacy_ssh=bool(item.get("legacy_ssh", False)),
         ))
     return servers
 
