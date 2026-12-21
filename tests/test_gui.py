@@ -1797,6 +1797,51 @@ def test_deploy_git_tab_commits_and_since_last(qapp, tmp_path, maven_project):
     assert d.result_tree.topLevelItemCount() == 1 and third
 
 
+def test_deploy_git_tab_staged_files(qapp, tmp_path, maven_project):
+    """[스테이징된 파일 담기]: 스테이징이 없으면 꺼져 있고, 있으면 혼자 또는 고른 커밋과 함께 담는다."""
+    from shipkit.gui.deploy_page import TAB_FILES, TAB_GIT
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(maven_project), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-q", "-m", "first")
+
+    dialogs = FakeDialogs()
+    w = make_window(_config(tmp_path, maven_project), dialogs)
+    d = w.deploy_page
+    assert not d.staged_check.isEnabled() and d.staged_check.text() == "스테이징된 파일 없음"
+
+    jsp = maven_project / "src/main/webapp/WEB-INF/views/user/list.jsp"
+    write(jsp, "staged")
+    git("add", "-A")
+    d.tabs.setCurrentIndex(TAB_FILES)
+    d.tabs.setCurrentIndex(TAB_GIT)                                           # git 탭으로 오면 다시 읽는다
+    assert d.staged_check.isEnabled() and d.staged_check.text() == "스테이징된 파일 1개 담기 (커밋 전)"
+    assert "list.jsp" in d.staged_check.toolTip()
+    d.staged_check.setChecked(True)
+    assert not d.range_edit.isEnabled() and d.pick_summary.text() == "스테이징된 파일 1개 (커밋 전)"
+    d.preview()
+    assert d.step == STEP_REVIEW and "스테이징된 파일 1개 (main, 커밋 전)" in d.summary_label.text()
+    assert d.result_tree.topLevelItemCount() == 1
+    d.make_package()
+    from shipkit import history
+    assert history.read_record(d.last_result.out_dir).source_kind == "git-staged"
+
+    d.start_over()                                                            # 새 배포: 체크가 풀린다
+    assert not d.staged_check.isChecked() and d.range_edit.isEnabled()
+    d.tabs.setCurrentIndex(TAB_GIT)
+    d.commit_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    d.staged_check.setChecked(True)
+    assert d.pick_summary.text().startswith("커밋 1개 선택됨") and "+  스테이징된 파일 1개" in d.pick_summary.text()
+
+    git("commit", "-q", "-m", "second")                                       # 커밋하면 스테이징이 비고 체크가 꺼진다
+    d.load_commits()
+    assert not d.staged_check.isEnabled() and not d.staged_check.isChecked()
+
+
 def test_deploy_switch_branch(qapp, tmp_path, maven_project):
     """점검 띠의 [바꾸기]: 다른 브랜치로 checkout 하면 커밋 목록을 다시 읽고 옛 미리보기는 지운다.
     커밋 안 한 수정이 있으면 먼저 묻고, 아니오면 그대로 둔다."""

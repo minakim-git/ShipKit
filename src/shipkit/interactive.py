@@ -131,6 +131,7 @@ class Wizard:
             options.append((kind, f"{label} 고르기"))
         if git_local.is_git_repo(project.root):
             options.append(("git", "git 범위 (태그·커밋 사이에 바뀐 파일)"))
+            options.append(("staged", "스테이징된 파일 (git add 한, 아직 커밋 전 파일)"))
         options.append(("files", "파일 목록 붙여넣기"))
         self.out("\n[2/3] 무엇을 배포할까요?")
         key = options[self.choose("번호", [label for _, label in options], default=0)][0]
@@ -141,6 +142,9 @@ class Wizard:
             return self.pick_requests(project, key)
         if key == "git":
             return self.pick_git_range(project)
+        if key == "staged":
+            return cli._collect(argparse.Namespace(mr=None, pr=None, git=None, files=None, paths=[], staged=True),
+                                self.cfg, project)
         return self.paste_files()
 
     def pick_requests(self, project: ProjectConfig, kind: str) -> Tuple[List[FileChange], SourceInfo]:

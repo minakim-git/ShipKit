@@ -114,7 +114,7 @@ class Entry:
 @dataclass
 class SourceInfo:
     """변경 목록을 어디서 가져왔는지 (보고서용)."""
-    kind: str  # "gitlab-mr" | "github-pr" | "git-diff" | "manual" | "build"
+    kind: str  # "gitlab-mr" | "github-pr" | "git-diff" | "git-commits" | "git-staged" | "manual" | "build"
     description: str
     merge_requests: List[dict] = field(default_factory=list)  # GitLab MR / GitHub PR 정보 (같은 모양)
     request_label: str = "Merge Request"                       # 보고서 제목용

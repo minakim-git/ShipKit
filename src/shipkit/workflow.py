@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Set, Tuple
 
 from shipkit import mapper, sync
 from shipkit.config import ProjectConfig
@@ -44,20 +44,39 @@ def collect_git(project: ProjectConfig, rev_range: str) -> Tuple[List[FileChange
     return changes, source
 
 
-def collect_commits(project: ProjectConfig, shas: Sequence[str]) -> Tuple[List[FileChange], SourceInfo]:
-    """고른 커밋들이 바꾼 파일을 합친다 (연속이 아니어도 됨). 같은 파일은 최종 상태만 남는다."""
+def collect_commits(project: ProjectConfig, shas: Sequence[str],
+                    staged: bool = False) -> Tuple[List[FileChange], SourceInfo]:
+    """고른 커밋들이 바꾼 파일을 합친다 (연속이 아니어도 됨). 같은 파일은 최종 상태만 남는다.
+
+    staged=True 면 스테이징(git add)한 아직 커밋 전 파일도 맨 마지막(가장 새 것)으로 더한다. 커밋 없이 스테이징만 골라도 된다.
+    """
     ordered = git_local.order_commits(project.root, [s.strip() for s in shas if s.strip()])
-    if not ordered:
+    if not ordered and not staged:
         raise InputError("커밋을 하나 이상 고르세요.")
     batches = [git_local.changes_of_commit(project.root, sha) for sha in ordered]
-    shorts = [s[:7] for s in ordered]
-    desc = f"git 커밋 {len(ordered)}개: " + ", ".join(shorts[:6]) + (f" 외 {len(shorts) - 6}개" if len(shorts) > 6 else "")
-    source = SourceInfo(kind="git-commits", description=desc)
+    parts: List[str] = []
+    if ordered:
+        shorts = [s[:7] for s in ordered]
+        parts.append(f"git 커밋 {len(ordered)}개: " + ", ".join(shorts[:6])
+                     + (f" 외 {len(shorts) - 6}개" if len(shorts) > 6 else ""))
+    if staged:
+        staged_batch = git_local.staged_changes(project.root)
+        if not staged_batch:
+            raise InputError("스테이징된 파일이 없습니다. git add 로 배포할 파일을 스테이징한 뒤 다시 하세요.")
+        batches.append(staged_batch)
+        branch = git_local.current_branch(project.root) or "detached HEAD"
+        parts.append(f"스테이징된 파일 {len(staged_batch)}개 ({branch}, 커밋 전)")
+    source = SourceInfo(kind="git-commits" if ordered else "git-staged", description=" + ".join(parts))
     missing = [s[:7] for s in ordered if git_local.contains_commit(project.root, s) is False]
     if missing:
         source.warnings.append(f"로컬 HEAD 에 들어 있지 않은 커밋: {', '.join(missing)}. "
                                "복사되는 파일은 지금 작업 폴더(현재 브랜치)의 파일과 빌드 결과입니다.")
     return merge_changes(batches), source
+
+
+def collect_staged(project: ProjectConfig) -> Tuple[List[FileChange], SourceInfo]:
+    """지금 브랜치에서 스테이징(git add)한, 아직 커밋하지 않은 파일."""
+    return collect_commits(project, [], staged=True)
 
 
 @dataclass
@@ -164,6 +183,15 @@ def mark_uncommitted(project: ProjectConfig, entries: List[Entry], changes: List
     except git_local.GitError as e:
         log.warning("git status 실패: %s", e)
         return
+    # 스테이징한 파일을 배포할 때는 '커밋 안 됨'이 당연하므로, 그 파일은 스테이징한 뒤 또 고친 경우만 알린다
+    staged = {c.path for c in changes if git_local.STAGED_ORIGIN in c.origin.split(",")}
+    unstaged: Set[str] = set()
+    if staged:
+        try:
+            unstaged = git_local.unstaged_paths(project.root)
+        except git_local.GitError as e:
+            log.warning("git diff 실패: %s", e)
+        dirty = {d for d in dirty if d not in staged or d in unstaged}
     if project.mode == "sync":
         # 빌드 결과는 보통 git 에 없으므로, 빌드에 들어갔을 수 있는 소스의 미커밋 수정을 본다.
         prefix = f"{project.build_dir}/"
@@ -174,7 +202,11 @@ def mark_uncommitted(project: ProjectConfig, entries: List[Entry], changes: List
             source.warnings.append(f"커밋되지 않은 로컬 수정이 빌드에 들어갔을 수 있습니다: {shown}")
         return
     for e in entries:
-        if e.change.path in dirty and e.artifacts:
+        if not e.artifacts or e.change.path not in dirty:
+            continue
+        if e.change.path in staged:
+            e.warn("스테이징한 뒤 또 고친 내용이 있습니다 - 스테이징한 내용이 아니라 지금 작업 폴더의 파일이 배포됩니다")
+        else:
             e.warn("커밋되지 않은 로컬 수정이 있습니다 - 저장소와 다른 내용이 배포될 수 있습니다")
 
 

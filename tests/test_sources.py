@@ -214,3 +214,30 @@ def test_list_and_switch_branches(tmp_path):
     assert git_local.current_branch(root) == "hotfix" and (root / "a.txt").read_text() == "dirty"
     with pytest.raises(git_local.GitError, match="없습니다"):
         git_local.switch_branch(root, "nope")
+
+
+@pytest.mark.skipif(__import__("shutil").which("git") is None, reason="git 이 없습니다")
+def test_staged_changes_and_unstaged_paths(tmp_path):
+    """스테이징된 파일 = HEAD 와 index 차이 (작업 폴더만 고친 것·추적 안 된 새 파일은 빠짐). 첫 커밋 전이면 전부 추가."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "a.txt").write_text("a")
+    _git(root, "add", "a.txt")
+    assert [(c.change, c.path, c.origin) for c in git_local.staged_changes(root)] == [(C.ADDED, "a.txt", "staged")]
+    (root / "b.txt").write_text("b")
+    (root / "한글.txt").write_text("k")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "first")
+    assert git_local.staged_changes(root) == [] and git_local.unstaged_paths(root) == set()
+
+    (root / "a.txt").write_text("a2")          # 스테이징
+    (root / "b.txt").write_text("b2")          # 작업 폴더만 (스테이징 안 함)
+    (root / "new.txt").write_text("n")         # 추적 안 되는 새 파일
+    _git(root, "add", "a.txt")
+    _git(root, "rm", "-q", "한글.txt")
+    staged = sorted((c.change, c.path) for c in git_local.staged_changes(root))
+    assert staged == [(C.DELETED, "한글.txt"), (C.MODIFIED, "a.txt")]
+    assert git_local.unstaged_paths(root) == {"b.txt"}
+    (root / "a.txt").write_text("a3")          # 스테이징한 뒤 또 고침
+    assert git_local.unstaged_paths(root) == {"a.txt", "b.txt"}

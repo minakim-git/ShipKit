@@ -7,7 +7,7 @@
   shipkit check   [-p 프로젝트]      설정·경로·GitLab 연결 점검
   shipkit mr      [-p 프로젝트]      GitLab MR 목록
   shipkit pr      [-p 프로젝트]      GitHub PR 목록
-  shipkit package [-p 프로젝트] --mr 12 15 | --pr 7 | --git A..B | --commits SHA... | --since-last | --files 목록.txt | 경로...
+  shipkit package [-p 프로젝트] --mr 12 15 | --pr 7 | --git A..B | --commits SHA... [--staged] | --staged | --since-last | --files 목록.txt | 경로...
                                     (sync 모드 프로젝트는 변경 출처 없이도 실행 가능)
   shipkit build   [-p 프로젝트] [--command "…"]   프로젝트를 빌드 (설정의 build_command, 비우면 프리셋 기본값)
   shipkit presets                   사용 가능한 프리셋 목록
@@ -247,11 +247,14 @@ def cmd_requests(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------- package
 def _collect(args: argparse.Namespace, cfg: Config, project: ProjectConfig) -> Tuple[List[FileChange], SourceInfo]:
     commits, since_last = getattr(args, "commits", None), getattr(args, "since_last", False)
-    modes = sum(bool(x) for x in (args.mr, getattr(args, "pr", None), args.git, commits, since_last, args.files, args.paths))
+    staged = getattr(args, "staged", False)
+    git_pick = commits or staged  # --commits 와 --staged 는 함께 써도 한 출처 (고른 커밋 + 스테이징)
+    modes = sum(bool(x) for x in (args.mr, getattr(args, "pr", None), args.git, git_pick, since_last, args.files, args.paths))
     if modes == 0 and project.mode == "sync":
         return workflow.collect_build(project)
     if modes != 1:
-        raise UsageError("변경 파일 출처를 하나만 지정하세요: --mr, --pr, --git, --commits, --since-last, --files, 또는 경로 직접 나열")
+        raise UsageError("변경 파일 출처를 하나만 지정하세요: --mr, --pr, --git, --commits(--staged 와 함께 가능), --staged, "
+                         "--since-last, --files, 또는 경로 직접 나열")
 
     if args.mr or getattr(args, "pr", None):
         provider = _provider(cfg, project, "gitlab" if args.mr else "github")
@@ -260,8 +263,11 @@ def _collect(args: argparse.Namespace, cfg: Config, project: ProjectConfig) -> T
     if args.git:
         return workflow.collect_git(project, args.git)
 
-    if commits:
-        return workflow.collect_commits(project, commits)
+    if git_pick:
+        try:
+            return workflow.collect_commits(project, commits or [], staged=staged)
+        except workflow.InputError as e:
+            raise UsageError(str(e)) from e
 
     if since_last:
         last = workflow.since_last_package(project)
@@ -575,6 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pr", type=int, nargs="+", metavar="NUM", help="GitHub PR 번호 (여러 개 가능)")
     p.add_argument("--git", metavar="A..B", help="로컬 git 리비전 범위 (A 만 주면 A..HEAD)")
     p.add_argument("--commits", metavar="SHA", nargs="+", help="고른 커밋들이 바꾼 파일 (연속이 아니어도 됨)")
+    p.add_argument("--staged", action="store_true",
+                   help="지금 브랜치에서 스테이징(git add)한, 아직 커밋 전 파일 (--commits 와 함께 쓰면 둘 다)")
     p.add_argument("--since-last", action="store_true", help="지난 패키지를 만들 때의 커밋부터 HEAD 까지")
     p.add_argument("--files", metavar="FILE", help="파일 목록 텍스트 ('-' 이면 표준입력)")
     p.add_argument("paths", nargs="*", help="변경 파일 경로 직접 나열")

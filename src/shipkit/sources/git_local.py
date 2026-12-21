@@ -289,6 +289,21 @@ def changes_of_commit(root: Path, sha: str) -> List[FileChange]:
     return parse_name_status_z(out, origin=sha[:7])
 
 
+STAGED_ORIGIN = "staged"
+
+
+def staged_changes(root: Path) -> List[FileChange]:
+    """스테이징(git add)한 파일: 지금 브랜치의 HEAD 와 index 의 차이 (아직 커밋하지 않은 것). 첫 커밋 전이면 전부 추가."""
+    out = run_git(root, "diff", "--cached", "--name-status", "-M", "--no-color", "-z", "--")
+    return parse_name_status_z(out, origin=STAGED_ORIGIN)
+
+
+def unstaged_paths(root: Path) -> Set[str]:
+    """스테이징한 뒤 작업 폴더에서 또 고친 추적 파일 (index 와 작업 폴더가 다른 것)."""
+    out = run_git(root, "diff", "--name-only", "--no-color", "-z", "--")
+    return {normalize_repo_path(p) for p in out.split("\0") if p}
+
+
 def collect_from_git(root: Path, rev_range: str) -> Tuple[List[FileChange], str]:
     base, head = parse_range(rev_range)
     out = run_git(root, "diff", "--name-status", "-M", "--no-color", "-z", base, head)

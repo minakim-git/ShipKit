@@ -125,8 +125,54 @@ def test_git_mode_warns_dirty_and_head_mismatch(maven_project, tmp_path, capsys)
     assert cli.main(["package", "-c", str(cfg), "--commits", "v2", "--dry-run"]) == 0        # 태그 이름도 커밋
     assert "git 커밋 1개" in capsys.readouterr().out
     assert cli.main(["package", "-c", str(cfg), "--commits", "v2", "--git", "v1..v2"]) == 2  # 출처는 하나만
+    assert cli.main(["package", "-c", str(cfg), "--staged", "--dry-run"]) == 2               # 스테이징된 파일 없음
+    assert "스테이징된 파일이 없습니다" in capsys.readouterr().err
     assert "범위 끝 v2" in out
     assert "커밋되지 않은 로컬 수정" in out
 
     code = cli.main(["package", "-c", str(cfg), "--git", "v1..v2", "--strict"])
     assert code == 1 and not (tmp_path / "out").exists()
+
+
+def test_staged_files_package(maven_project, tmp_path, capsys):
+    """--staged: 스테이징한 커밋 전 파일만 담는다. 커밋과 함께 담을 수 있고, 스테이징 뒤 또 고친 파일만 경고한다."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(maven_project), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    jsp = maven_project / "src/main/webapp/WEB-INF/views/user/list.jsp"
+    js = maven_project / "src/main/webapp/js/한글 파일.js"
+    xml = maven_project / "src/main/resources/mapper/user.xml"
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-q", "-m", "init")
+    write(xml, "<mapper>v2</mapper>")
+    git("commit", "-q", "-am", "mapper")
+    sha = git("rev-parse", "HEAD")
+    write(jsp, "staged edit")
+    git("add", jsp.relative_to(maven_project).as_posix())
+    write(js, "not staged")                                   # 작업 폴더만 고친 파일은 담지 않는다
+
+    cfg = tmp_path / "shipkit.yaml"
+    cfg.write_text(yaml.safe_dump({"projects": {"erp": {
+        "root": maven_project.as_posix(), "output_dir": (tmp_path / "out").as_posix(), "server_path": "/app/ROOT",
+    }}}), encoding="utf-8")
+
+    assert cli.main(["package", "-c", str(cfg), "--staged", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "스테이징된 파일 1개 (main, 커밋 전)" in out
+    assert "list.jsp" in out and "한글 파일.js" not in out and "user.xml" not in out
+    assert "커밋되지 않은 로컬 수정" not in out and "또 고친" not in out    # 스테이징한 파일은 '커밋 안 됨' 경고 없음
+
+    assert cli.main(["package", "-c", str(cfg), "--commits", sha[:7], "--staged", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert f"git 커밋 1개: {sha[:7]} + 스테이징된 파일 1개" in out and "user.xml" in out and "list.jsp" in out
+
+    write(jsp, "edited again after staging")
+    assert cli.main(["package", "-c", str(cfg), "--staged", "--dry-run"]) == 0
+    assert "스테이징한 뒤 또 고친 내용이 있습니다" in capsys.readouterr().out
+    assert cli.main(["package", "-c", str(cfg), "--staged", "--git", "HEAD~1..HEAD"]) == 2   # 출처는 하나만
+
+    from shipkit import workflow
+    changes, source = workflow.collect_staged(config.load_config(str(cfg)).project("erp"))
+    assert source.kind == "git-staged" and [c.path for c in changes] == ["src/main/webapp/WEB-INF/views/user/list.jsp"]

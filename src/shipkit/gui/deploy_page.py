@@ -194,6 +194,7 @@ class DeployPage(QWidget):
         self.tabs.addTab(self._files_tab(), "파일 목록")
         self.tabs.addTab(self._build_tab(), "빌드 결과 전체")
         self.tabs.currentChanged.connect(self._invalidate)
+        self.tabs.currentChanged.connect(lambda i: i == TAB_GIT and self.load_staged())  # IDE 에서 git add 한 뒤 돌아왔을 때
         self.tabs.currentChanged.connect(lambda i: self.req_hint.setVisible(i == TAB_REQUESTS))
         self.tabs.setCornerWidget(self.req_hint, Qt.Corner.TopRightCorner)
         layout.addWidget(self.tabs, 1)
@@ -271,10 +272,17 @@ class DeployPage(QWidget):
         self.since_label = label("", "muted")
         layout.addWidget(self.since_label)
         self.last_package: Optional[workflow.LastPackage] = None
+        self.staged_count = 0
 
         mid = QHBoxLayout()
         mid.addWidget(label("또는 커밋을 골라 담기", "fieldLabel", wrap=False))
         mid.addStretch(1)
+        # 스테이징(git add)한, 아직 커밋 전 파일: 혼자 담아도 되고 고른 커밋과 함께 담아도 된다
+        self.staged_check = QCheckBox("스테이징된 파일 담기")
+        self.staged_check.setEnabled(False)
+        self.staged_check.toggled.connect(self._on_commits_changed)
+        mid.addWidget(self.staged_check)
+        mid.addSpacing(8)
         self.commits_btn = button("새로 고침", "ghost")
         self.commits_btn.clicked.connect(self.load_commits)
         mid.addWidget(self.commits_btn)
@@ -769,9 +777,13 @@ class DeployPage(QWidget):
             text = (f"{len(numbers)}개 선택됨  ·  " + ", ".join(f"{prefix}{n}" for n in numbers)) if numbers else \
                 "배포할 MR/PR 을 고르세요."
         elif tab == TAB_GIT:
-            shas = self.selected_commits()
-            if shas:
-                text = f"커밋 {len(shas)}개 선택됨  ·  " + ", ".join(s[:7] for s in shas[:6]) + (" …" if len(shas) > 6 else "")
+            shas, staged = self.selected_commits(), self.staged_check.isChecked()
+            if shas or staged:
+                parts = [f"커밋 {len(shas)}개 선택됨  ·  " + ", ".join(s[:7] for s in shas[:6]) + (" …" if len(shas) > 6 else "")] \
+                    if shas else []
+                if staged:
+                    parts.append(f"스테이징된 파일 {self.staged_count}개 (커밋 전)")
+                text = "  +  ".join(parts)
             else:
                 text = f"{self.range_edit.text().strip() or '-'}  사이에 바뀐 파일"
         elif tab == TAB_FILES:
@@ -810,6 +822,35 @@ class DeployPage(QWidget):
             self.since_label.setText(f"커밋 목록을 읽지 못했습니다: {msg}")
 
         self.ctx.runner.run(lambda: git_local.recent_commits(root, 50), self._show_commits, failed, quiet=True)
+        self.load_staged()
+
+    def load_staged(self) -> None:
+        """[스테이징된 파일 담기] 옆에 지금 스테이징된 파일 수를 보여 준다 (없으면 끈다)."""
+        p = self.project
+        if p is None or not self.tabs.isTabVisible(TAB_GIT):
+            self._show_staged([])
+            return
+        root = p.root
+        self.ctx.runner.run(lambda: git_local.staged_changes(root), self._show_staged,
+                            lambda _msg: self._show_staged([]), quiet=True)
+
+    def _show_staged(self, changes) -> None:
+        self.staged_count = len(changes)
+        box = self.staged_check
+        box.blockSignals(True)
+        if not changes:
+            box.setChecked(False)
+        box.setEnabled(bool(changes))
+        box.blockSignals(False)
+        box.setText(f"스테이징된 파일 {len(changes)}개 담기 (커밋 전)" if changes else "스테이징된 파일 없음")
+        mark = {"A": "추가", "D": "삭제"}
+        shown = [f"{mark.get(c.change.value, '수정')}  {c.path}" for c in changes[:20]]
+        if len(changes) > 20:
+            shown.append(f"… 외 {len(changes) - 20}개")
+        box.setToolTip("지금 브랜치에서 git add 한, 아직 커밋하지 않은 파일입니다. 고른 커밋과 함께 담을 수도 있습니다.\n\n"
+                       + "\n".join(shown) if changes else
+                       "git add 로 스테이징한 파일이 없습니다. 스테이징한 뒤 [새로 고침]을 누르세요.")
+        self._on_commits_changed()
 
     def _show_commits(self, commits) -> None:
         t = self.commit_table
@@ -850,6 +891,9 @@ class DeployPage(QWidget):
         for row in range(self.commit_table.rowCount()):
             self.commit_table.item(row, 0).setCheckState(Qt.CheckState.Unchecked)
         self.commit_table.blockSignals(False)
+        self.staged_check.blockSignals(True)
+        self.staged_check.setChecked(False)
+        self.staged_check.blockSignals(False)
         self.range_edit.setEnabled(True)
 
     def selected_commits(self) -> List[str]:
@@ -861,8 +905,8 @@ class DeployPage(QWidget):
         return shas
 
     def _on_commits_changed(self, *_args) -> None:
-        """커밋을 하나라도 고르면 범위 칸은 쓰지 않는다 (둘 중 하나만)."""
-        self.range_edit.setEnabled(not self.selected_commits())
+        """커밋(또는 스테이징된 파일)을 하나라도 고르면 범위 칸은 쓰지 않는다 (둘 중 하나만)."""
+        self.range_edit.setEnabled(not self.selected_commits() and not self.staged_check.isChecked())
         self._invalidate()
 
     def _refresh_since(self) -> None:
@@ -983,12 +1027,13 @@ class DeployPage(QWidget):
             kind = self.service_combo.currentData()
             return lambda: workflow.collect_requests(providers.make_provider(cfg, project, kind), project, numbers)
         if tab == TAB_GIT:
-            shas = self.selected_commits()
-            if shas:
-                return lambda: workflow.collect_commits(project, shas)
+            shas, staged = self.selected_commits(), self.staged_check.isChecked()
+            if shas or staged:
+                return lambda: workflow.collect_commits(project, shas, staged=staged)
             rng = self.range_edit.text().strip()
             if not rng:
-                self.ctx.dialogs.error("입력 확인", "git 범위를 입력하거나 아래에서 커밋을 고르세요. 예: v1.2..HEAD")
+                self.ctx.dialogs.error("입력 확인", "git 범위를 입력하거나 아래에서 커밋(또는 스테이징된 파일)을 고르세요. "
+                                                 "예: v1.2..HEAD")
                 return None
             return lambda: workflow.collect_git(project, rng)
         if tab == TAB_FILES:

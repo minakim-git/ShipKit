@@ -24,8 +24,8 @@ from shipkit.gui.server_status import (
 )
 from shipkit.gui.widgets import META_ROLE, Chip, CommandRow, ElidedLabel, button, label, open_path
 
-SOURCE_LABEL = {"gitlab-mr": "GitLab MR", "github-pr": "GitHub PR", "git-diff": "git 범위", "manual": "파일 목록",
-                "build": "빌드 결과", "unknown": "예전 패키지"}
+SOURCE_LABEL = {"gitlab-mr": "GitLab MR", "github-pr": "GitHub PR", "git-diff": "git 범위", "git-commits": "git 커밋",
+                "git-staged": "스테이징", "manual": "파일 목록", "build": "빌드 결과", "unknown": "예전 패키지"}
 
 
 INDEX_ROLE = Qt.ItemDataRole.UserRole + 1   # 목록 항목 -> records 의 번호 (날짜 머리글 항목에는 없다)
