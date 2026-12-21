@@ -88,6 +88,8 @@ def test_find_tools_when_not_on_path(tmp_path, monkeypatch):
     programs = tmp_path / "programs"
     monkeypatch.setattr(build, "_PROGRAM_DIRS", [str(programs)])
     monkeypatch.setattr(build.shutil, "which", lambda name: None)
+    monkeypatch.setattr(build, "_registry_jdks", lambda: [])
+    monkeypatch.setattr(build.Path, "home", lambda: tmp_path / "me")
     monkeypatch.delenv("JAVA_HOME", raising=False)
     monkeypatch.delenv("MAVEN_HOME", raising=False)
     monkeypatch.delenv("M2_HOME", raising=False)
@@ -116,14 +118,74 @@ def test_find_tools_when_not_on_path(tmp_path, monkeypatch):
     monkeypatch.setenv("MAVEN_HOME", str(home.parent))
     assert build.find_tool("mvn", root) == home / mvn.name                           # MAVEN_HOME 이 IntelliJ 보다 먼저
 
-    jdk = programs / "Java" / "jdk-17" / "bin"
-    jdk.mkdir(parents=True)
-    (jdk / ("java.exe" if sys.platform == "win32" else "java")).write_text("", encoding="utf-8")
+    jdk = _fake_java(programs / "Java" / "jdk-17") / "bin"
     assert build.find_java_home() == jdk.parent
     env, notes = build.build_env()
     assert env["JAVA_HOME"] == str(jdk.parent) and env["PATH"].startswith(str(jdk)) and notes == [f"  (JAVA_HOME 이 없어 {jdk.parent} 를 씁니다)"]
     monkeypatch.setenv("JAVA_HOME", str(jdk.parent))
     assert build.build_env()[1] == []                                                  # JAVA_HOME 이 있으면 그대로
+
+
+def _fake_java(home, javac=True, version=""):
+    ext = ".exe" if sys.platform == "win32" else ""
+    (home / "bin").mkdir(parents=True)
+    for name in ("java", "javac") if javac else ("java",):
+        (home / "bin" / (name + ext)).write_text("", encoding="utf-8")
+    if version:
+        (home / "release").write_text(f'IMPLEMENTOR="x"\nJAVA_VERSION="{version}"\n', encoding="utf-8")
+    return home
+
+
+def test_jdk_found_when_only_jre_is_configured(tmp_path, monkeypatch):
+    """PATH 나 JAVA_HOME 이 JRE(javac 없음)를 가리켜도 설치된 JDK 를 찾아 쓰고, 프로젝트의 자바 버전에 맞는 것을 고른다."""
+    from pathlib import Path
+    programs, me = tmp_path / "programs", tmp_path / "me"
+    on_path = {}
+    monkeypatch.setattr(build, "_PROGRAM_DIRS", [str(programs)])
+    monkeypatch.setattr(build, "_registry_jdks", lambda: [])
+    monkeypatch.setattr(build.Path, "home", lambda: me)
+    monkeypatch.setattr(build.shutil, "which", lambda name: on_path.get(name))
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    ext = ".exe" if sys.platform == "win32" else ""
+    jre = _fake_java(tmp_path / "javapath", javac=False)
+    on_path["java"] = str(jre / "bin" / ("java" + ext))
+    assert build.find_java_home() is None and build.build_env()[1] == []              # JDK 가 정말 없으면 못 찾는다
+    _fake_java(programs / "Java" / "jdk-empty", javac=False)                          # 이름만 JDK 인 폴더는 치지 않는다
+    assert build.find_java_home() is None
+
+    jdk8 = _fake_java(programs / "Java" / "jdk1.8.0_301")
+    env, notes = build.build_env(8)                                                   # PATH 에 JRE 만
+    assert env["JAVA_HOME"] == str(jdk8) and env["PATH"].startswith(str(jdk8 / "bin"))
+    assert notes == [f"  (PATH 의 java 에 컴파일러(javac)가 없어 {jdk8} 를 씁니다)"]
+    monkeypatch.setenv("JAVA_HOME", str(jre))                                         # JAVA_HOME 이 JRE
+    env, notes = build.build_env(8)
+    assert env["JAVA_HOME"] == str(jdk8) and notes == [f"  (JAVA_HOME({jre})이 JDK 폴더가 아니어서 {jdk8} 를 씁니다)"]
+    monkeypatch.setenv("JAVA_HOME", str(jdk8 / "bin"))                                # JAVA_HOME 에 bin 까지 적은 경우
+    assert build.find_java_home() == jdk8
+    _fake_java(jdk8 / "jre", javac=False)
+    monkeypatch.setenv("JAVA_HOME", str(jdk8 / "jre"))                                # JDK 안의 jre
+    assert build.find_java_home() == jdk8
+    monkeypatch.delenv("JAVA_HOME")
+    on_path["java"] = str(jdk8 / "jre" / "bin" / ("java" + ext))
+    assert build.find_java_home() == jdk8
+    on_path["java"] = str(jre / "bin" / ("java" + ext))
+
+    jdk17 = _fake_java(me / ".jdks" / "openjdk-17.0.2")                               # IntelliJ 가 받은 JDK
+    jbr21 = _fake_java(programs / "JetBrains" / "IntelliJ IDEA 2025.3" / "jbr", version="21.0.5")
+    jdk11 = _fake_java(tmp_path / "D" / "java11", version="11.0.2")                   # 다른 곳에 설치 (레지스트리)
+    monkeypatch.setattr(build, "_registry_jdks", lambda: [jdk11, Path(tmp_path / "gone")])
+    assert set(build.installed_jdks()) == {jdk8, jdk17, jbr21, jdk11}
+    assert [build.find_java_home(v) for v in (8, 11, 17, 21)] == [jdk8, jdk11, jdk17, jbr21]
+    assert build.find_java_home(7) == jdk8 and build.find_java_home(16) == jdk17      # 없으면 가까운 위 버전
+    assert build.choose_jdk([jbr21, jdk17], 7) == jdk17                               # 21 의 javac 는 7 을 컴파일하지 못한다
+    monkeypatch.setenv("JAVA_HOME", str(jdk17))
+    assert build.find_java_home(8) == jdk17 and build.build_env(8)[1] == []           # 제대로 둔 JAVA_HOME 은 그대로 따른다
+
+    assert [build.java_major(v) for v in ("1.8", "1.8.0_301", "17", "jdk-17.0.2", "", "x")] == [8, 8, 17, 17, 0, 0]
+    assert build.project_java(tmp_path) == 0
+    (tmp_path / "pom.xml").write_text("<project><properties><maven.compiler.source>1.8</maven.compiler.source></properties></project>",
+                                      encoding="utf-8")
+    assert build.project_java(tmp_path) == 8
 
 
 def _jdk():

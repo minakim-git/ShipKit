@@ -182,8 +182,8 @@ def run(project: ProjectConfig, output: Callable[[str], None], run_process, mave
                             "빌드 방식을 '명령 실행' 으로 바꾸고 빌드 명령(예: mvn -DskipTests compile)을 적으세요.")
     javac = javac_path(java_home)
     if javac is None:
-        raise IdeBuildError("javac 를 찾지 못했습니다. JDK(JRE 말고)를 설치하고 JAVA_HOME 을 두거나 PATH 에 넣으세요. "
-                            "IntelliJ 가 있으면 그 안의 JBR 도 찾아봅니다.")
+        raise IdeBuildError("javac 를 찾지 못했습니다. 이 PC 의 설치 폴더에서도 JDK 를 찾지 못했습니다. JDK(JRE 말고)를 설치하거나, "
+                            "이미 있으면 환경 변수 JAVA_HOME 에 그 폴더를 넣고 ShipKit 을 다시 켜세요.")
     sources = sources_of(root, info)
     if not sources:
         raise IdeBuildError(f"자바 소스가 없습니다: {root / info.source_dir}")

@@ -8,6 +8,7 @@ from __future__ import annotations
 import locale
 import os
 import queue
+import re
 import shlex
 import shutil
 import subprocess
@@ -63,7 +64,7 @@ def command_for(project: ProjectConfig) -> str:
 
 
 # ---------------------------------------------------------------------- 도구 찾기 (PATH 에 없을 때)
-# IDE(IntelliJ)로만 빌드하던 PC 에는 mvn·JDK 가 PATH 에 없다. 그런 PC 에서도 되게 흔한 위치를 뒤진다.
+# IDE 로만 빌드하던 PC 에는 mvn·JDK 가 PATH 에 없거나 JRE 만 있다. 그런 PC 에서도 되게 흔한 위치를 뒤진다.
 _PROGRAM_DIRS = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                  os.environ.get("LOCALAPPDATA", ""), os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
                  os.path.join(os.environ.get("LOCALAPPDATA", ""), "JetBrains", "Toolbox", "apps"), "C:\\", r"C:\tools",
@@ -124,20 +125,91 @@ def find_tool(tool: str, root: Optional[Path] = None) -> Optional[Path]:
     return None
 
 
-def find_java_home() -> Optional[Path]:
-    """JAVA_HOME 이 없고 PATH 에 java 도 없을 때 쓸 JDK: 흔한 설치 폴더와 IntelliJ 에 딸린 JBR."""
-    env = os.environ.get("JAVA_HOME", "")
-    if env and (Path(env) / "bin").is_dir():
-        return Path(env)
+def _exe(home: Path, name: str) -> Path:
+    return home / "bin" / (name + (".exe" if os.name == "nt" else ""))
+
+
+def _jdk_at(path: Path) -> Optional[Path]:
+    """그 폴더가 JDK(javac 있음)면 그 폴더. JDK 안의 jre 나 bin 을 가리키면 한 단계 위. 아니면 None."""
+    return next((d for d in (path, path.parent) if _exe(d, "javac").is_file()), None)
+
+
+def java_major(text: str) -> int:
+    """자바 버전 글이나 폴더 이름의 큰 버전: 1.8.0_301 -> 8, jdk-17.0.2 -> 17. 모르면 0."""
+    m = re.search(r"(\d+)(?:\.(\d+))?", text)
+    if m is None:
+        return 0
+    return int(m.group(2)) if m.group(1) == "1" and m.group(2) else int(m.group(1))
+
+
+def _jdk_major(home: Path) -> int:
+    """JDK 의 큰 버전: release 파일의 JAVA_VERSION, 없으면 폴더 이름에서."""
+    try:
+        m = re.search(r'^JAVA_VERSION="?([^"\r\n]+)', (home / "release").read_text(encoding="utf-8", errors="replace"), re.M)
+    except OSError:
+        m = None
+    return java_major(m.group(1) if m else home.name)
+
+
+def _registry_jdks() -> List[Path]:
+    """설치 프로그램이 레지스트리에 적어 둔 JDK 위치 (D: 처럼 다른 곳에 설치한 것도 찾게). Windows 가 아니면 빈 목록."""
+    if os.name != "nt":
+        return []
+    import winreg
+    found: List[Path] = []
+    for base in (r"SOFTWARE\JavaSoft\JDK", r"SOFTWARE\JavaSoft\Java Development Kit"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as key:
+                for i in range(winreg.QueryInfoKey(key)[0]):
+                    try:
+                        with winreg.OpenKey(key, winreg.EnumKey(key, i)) as sub:
+                            found.append(Path(winreg.QueryValueEx(sub, "JavaHome")[0]))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def installed_jdks() -> List[Path]:
+    """이 PC 에 설치된 JDK(javac 있는 것): 흔한 설치 폴더, IntelliJ 가 받은 것(~/.jdks), 레지스트리, IntelliJ 에 딸린 JBR."""
+    dirs = _glob_dirs(("Java/jdk*", "Eclipse Adoptium/jdk*", "Microsoft/jdk*", "Amazon Corretto/jdk*", "Zulu/zulu*", "BellSoft/*jdk*",
+                       "OpenJDK/jdk*", "jdk*"))
+    own = Path.home() / ".jdks"
+    dirs += sorted((d for d in own.iterdir() if d.is_dir()), reverse=True) if own.is_dir() else []
+    dirs += _registry_jdks()
+    dirs += _glob_dirs(("JetBrains/IntelliJ IDEA*/jbr", "IntelliJ IDEA*/jbr", "IntelliJ IDEA*/ch-*/*/jbr"))
+    return [d for d in dict.fromkeys(dirs) if _exe(d, "javac").is_file()]
+
+
+def choose_jdk(jdks: Sequence[Path], want: int = 0) -> Optional[Path]:
+    """설치된 JDK 중 하나: 프로젝트의 자바 버전(want)과 같은 것 → 그 버전을 컴파일할 수 있는 것 중 가장 가까운 위 버전 → 가장 최근 것.
+    같은 버전이면 IntelliJ 에 딸린 JBR 은 나중."""
+    def oldest(major: int) -> int:   # 그 JDK 의 javac 가 받아 주는 가장 낮은 -source
+        return 8 if major >= 20 else 7 if major >= 12 else 6 if major >= 9 else 1
+
+    def rank(home: Path) -> Tuple[int, int, bool]:
+        major = _jdk_major(home)
+        if want and major >= want and oldest(major) <= want:
+            return (0, major - want, home.name == "jbr")
+        return (1, -major, home.name == "jbr")
+
+    return min(jdks, key=rank) if jdks else None
+
+
+def find_java_home(want: int = 0) -> Optional[Path]:
+    """빌드에 쓸 JDK. JAVA_HOME 이 JDK 면 그것, 아니면 PATH 의 javac(None: 그대로 쓰면 된다), 그것도 없으면 설치된 JDK 를 찾는다.
+    java 만 있고 javac 가 없으면(JRE. 오라클 설치 프로그램이 PATH 에 넣는 javapath 가 그렇다) 컴파일할 수 없으니 JDK 로 치지 않는다."""
+    env = os.environ.get("JAVA_HOME", "").strip().strip('"')
+    if env and (home := _jdk_at(Path(env))):
+        return home
+    javac = shutil.which("javac")
+    if javac:
+        return _jdk_at(Path(javac).parent) if env else None   # JAVA_HOME 이 JRE 면 Maven 이 그것을 쓰므로 바꿔 준다
     java = shutil.which("java")
-    if java:
-        return None   # PATH 의 java 를 그대로 쓴다
-    patterns = ("Java/jdk*", "Eclipse Adoptium/jdk*", "Microsoft/jdk*", "Amazon Corretto/jdk*", "Zulu/zulu*", "BellSoft/*jdk*",
-                "OpenJDK/jdk*", "jdk*", "JetBrains/IntelliJ IDEA*/jbr", "IntelliJ IDEA*/jbr", "IntelliJ IDEA*/ch-*/*/jbr")
-    for d in _glob_dirs(patterns):
-        if (d / "bin" / ("java.exe" if os.name == "nt" else "java")).is_file():
-            return d
-    return None
+    if java and (home := _jdk_at(Path(java).parent.parent)):  # JDK 안의 jre/bin/java
+        return home
+    return choose_jdk(installed_jdks(), want)
 
 
 def resolve_command(cmd: str, root: Path) -> Tuple[str, List[str]]:
@@ -163,17 +235,35 @@ def resolve_command(cmd: str, root: Path) -> Tuple[str, List[str]]:
     return cmd, notes
 
 
-def build_env() -> Tuple[Dict[str, str], List[str]]:
-    """빌드 프로세스의 환경: JAVA_HOME 이 없으면 찾은 JDK 를 넣고 PATH 앞에 그 bin 을 둔다. 반환: (환경, 안내 줄들)."""
+def build_env(want: int = 0) -> Tuple[Dict[str, str], List[str]]:
+    """빌드 프로세스의 환경: JAVA_HOME 이 없거나 JDK 가 아니면 찾은 JDK 를 넣고 PATH 앞에 그 bin 을 둔다. want 는 프로젝트의
+    자바 버전(모르면 0). 이 PC 의 환경 변수는 바꾸지 않는다. 반환: (환경, 안내 줄들)."""
     env = dict(os.environ)
-    notes: List[str] = []
-    if not env.get("JAVA_HOME") and not shutil.which("java"):
-        home = find_java_home()
-        if home is not None:
-            env["JAVA_HOME"] = str(home)
-            env["PATH"] = str(home / "bin") + os.pathsep + env.get("PATH", "")
-            notes.append(f"  (JAVA_HOME 이 없어 {home} 를 씁니다)")
-    return env, notes
+    current = env.get("JAVA_HOME", "")
+    home = find_java_home(want)
+    if home is None or (current and Path(current) == home):
+        return env, []
+    if current:
+        why = f"JAVA_HOME({current})이 JDK 폴더가 아니어서"
+    elif shutil.which("java"):
+        why = "PATH 의 java 에 컴파일러(javac)가 없어"
+    else:
+        why = "JAVA_HOME 이 없어"
+    env["JAVA_HOME"] = str(home)
+    env["PATH"] = str(home / "bin") + os.pathsep + env.get("PATH", "")
+    return env, [f"  ({why} {home} 를 씁니다)"]
+
+
+def project_java(root: Path) -> int:
+    """pom.xml 에 적힌 자바 버전 (1.8 -> 8). pom.xml 이 없거나 안 적혀 있으면 0."""
+    pom = root / "pom.xml"
+    if not pom.is_file():
+        return 0
+    try:
+        info = idebuild.read_pom(pom)
+    except idebuild.IdeBuildError:
+        return 0   # 잘못된 pom.xml 은 빌드하면서 알린다
+    return java_major(info.release or info.source or info.target)
 
 
 def _decode(line: bytes, fallback: str) -> str:
@@ -269,18 +359,18 @@ def run_build(project: ProjectConfig, output: Callable[[str], None], is_cancelle
     직접 컴파일한다 (idebuild). 출력은 output 으로 한 줄씩. 명령도 없고 IDE 식도 아니면 BuildError."""
     if not project.root.is_dir():
         raise BuildError(f"프로젝트 로컬 경로가 없습니다: {project.root}")
-    env, env_notes = build_env()
+    env, env_notes = build_env(project_java(project.root))
     start = time.monotonic()
     if not uses_command(project, command):
         java_home = Path(env["JAVA_HOME"]) if env.get("JAVA_HOME") else None
+        for note in env_notes:
+            output(note + "\n")
         try:
             code, cancelled, label = idebuild.run(
                 project, output, lambda args, cwd: _stream(args, False, cwd, env, output, is_cancelled),
                 lambda: maven_classpath(project, output, env, is_cancelled), java_home, is_cancelled)
         except idebuild.IdeBuildError as e:
             raise BuildError(str(e)) from e
-        for note in env_notes:
-            output(note + "\n")
         return BuildResult(label, code, time.monotonic() - start, cancelled)
     cmd = (command or "").strip() or command_for(project)
     if not cmd:
