@@ -1668,6 +1668,48 @@ def test_user_guide_dialog(qapp, tmp_path, maven_project):
     w.close()
 
 
+def test_user_guide_images(qapp, tmp_path, maven_project):
+    """가이드 그림: 문서가 가리키는 그림은 모두 패키지에 있고, 창 너비에 맞춰 줄어들며, 누르면 원래 크기로 열린다."""
+    import re
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QImage, QTextCursor
+    from shipkit.gui import guide_view
+
+    names = re.findall(r"!\[[^\]]*\]\((images/[^)]+)\)", guide_view.guide_markdown())
+    assert len(names) >= 15
+    for name in names:
+        assert not QImage(str(guide_view.docs_dir() / name)).isNull(), name
+
+    w = make_window(_config(tmp_path, maven_project))
+    g = guide_view.show_guide(w)
+    g.resize(700, 600)
+    qapp.processEvents()
+    g._fit_images()
+    frags = list(guide_view._image_fragments(g.browser.document()))
+    assert {guide_view.image_name(f[2]) for f in frags} == set(names)
+    avail = g.browser.viewport().width()
+    for _pos, _len, fmt in frags:
+        natural = QImage(str(guide_view.docs_dir() / guide_view.image_name(fmt)))
+        assert 0 < fmt.width() <= min(natural.width(), avail)                      # 창보다 크지 않고, 늘리지도 않는다
+        assert abs(fmt.height() / fmt.width() - natural.height() / natural.width()) < 0.01  # 비율 유지
+
+    pos, _len, fmt = frags[0]                                                       # 그림 위치를 누르면 크게 보기
+    cursor = QTextCursor(g.browser.document())
+    cursor.setPosition(pos)
+    g.browser.setTextCursor(cursor)
+    g.browser.ensureCursorVisible()
+    qapp.processEvents()
+    rect = g.browser.cursorRect(cursor)
+    point = QPoint(rect.x() + 20, rect.y() + 20)
+    assert g.image_at(point) == guide_view.image_name(fmt)
+    dialog = g.open_image(guide_view.image_name(fmt))
+    assert dialog is not None and dialog.isVisible()
+    dialog.close()
+    assert g.open_image("images/없는그림.png") is None
+    g.close()
+    w.close()
+
+
 def test_unexpected_error_is_logged_and_shown(qapp, tmp_path):
     """화면 스레드의 처리되지 않은 예외: 로그 파일에 추적을 남기고 창으로 알린다. 백그라운드 작업의 오류도 로그에."""
     import sys
