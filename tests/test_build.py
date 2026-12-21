@@ -89,6 +89,7 @@ def test_find_tools_when_not_on_path(tmp_path, monkeypatch):
     monkeypatch.setattr(build, "_PROGRAM_DIRS", [str(programs)])
     monkeypatch.setattr(build.shutil, "which", lambda name: None)
     monkeypatch.setattr(build, "_registry_jdks", lambda: [])
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     monkeypatch.setattr(build.Path, "home", lambda: tmp_path / "me")
     monkeypatch.delenv("JAVA_HOME", raising=False)
     monkeypatch.delenv("MAVEN_HOME", raising=False)
@@ -143,6 +144,7 @@ def test_jdk_found_when_only_jre_is_configured(tmp_path, monkeypatch):
     on_path = {}
     monkeypatch.setattr(build, "_PROGRAM_DIRS", [str(programs)])
     monkeypatch.setattr(build, "_registry_jdks", lambda: [])
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     monkeypatch.setattr(build.Path, "home", lambda: me)
     monkeypatch.setattr(build.shutil, "which", lambda name: on_path.get(name))
     monkeypatch.delenv("JAVA_HOME", raising=False)
@@ -186,6 +188,92 @@ def test_jdk_found_when_only_jre_is_configured(tmp_path, monkeypatch):
     (tmp_path / "pom.xml").write_text("<project><properties><maven.compiler.source>1.8</maven.compiler.source></properties></project>",
                                       encoding="utf-8")
     assert build.project_java(tmp_path) == 8
+
+
+def test_ide_build_uses_project_java_version(tmp_path, monkeypatch):
+    """IDE 식 빌드는 프로젝트의 자바 버전에 맞는 JDK 를 쓴다: JAVA_HOME 이 다른 버전이어도, IntelliJ 에만 등록돼 있어도.
+    버전을 모르면 최신이 아니라 8 에 가까운 것 (최신으로 만든 class 는 서버에서 돌지 않는다)."""
+    monkeypatch.setattr(build, "_PROGRAM_DIRS", [])
+    monkeypatch.setattr(build, "_registry_jdks", lambda: [])
+    monkeypatch.setattr(build.Path, "home", lambda: tmp_path / "me")
+    monkeypatch.setattr(build.shutil, "which", lambda name: None)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    jdk26 = _fake_java(tmp_path / "me" / ".jdks" / "openjdk-26.0.1", version="26.0.1")
+    assert build.find_java_home(8, ide=True) == jdk26                                 # 그것뿐이면 그것
+    jdk8 = _fake_java(tmp_path / "tools" / "java8", version="1.8.0_202")
+    jdk17 = _fake_java(tmp_path / "me" / "sdk17", version="17.0.9")
+    table = tmp_path / "appdata" / "JetBrains" / "IntelliJIdea2025.3" / "options" / "jdk.table.xml"
+    table.parent.mkdir(parents=True)
+    table.write_text(f'''<application><component name="ProjectJdkTable">
+<jdk version="2"><name value="1.8" /><homePath value="{jdk8.as_posix()}" /></jdk>
+<jdk version="2"><name value="17" /><homePath value="$USER_HOME$/sdk17" /></jdk>
+<jdk version="2"><name value="Python" /><homePath value="C:/py/python.exe" /></jdk></component></application>''', encoding="utf-8")
+    assert set(build.installed_jdks()) == {jdk26, jdk8, jdk17}
+    assert [build.find_java_home(v, ide=True) for v in (8, 17, 26, 0)] == [jdk8, jdk17, jdk26, jdk8]
+    monkeypatch.setenv("JAVA_HOME", str(jdk26))
+    env, notes = build.build_env(8, ide=True)
+    assert env["JAVA_HOME"] == str(jdk8) and notes == [f"  (프로젝트가 자바 8 이라 {jdk8} 를 씁니다)"]
+    assert build.build_env(8)[1] == [] and build.find_java_home(8) == jdk26           # 명령 실행은 JAVA_HOME 그대로
+    assert build.build_env(0, ide=True)[1] == []                                      # 버전을 모르면 JAVA_HOME 을 따른다
+    monkeypatch.setenv("JAVA_HOME", str(jdk17))
+    assert build.find_java_home(11, ide=True) == jdk17                                # 같은 버전이 없고 JAVA_HOME 으로 되면 그것
+    monkeypatch.setenv("JAVA_HOME", str(jdk8))
+    assert build.find_java_home(11, ide=True) == jdk17                                # JAVA_HOME 으로는 안 되면 되는 것
+
+
+def test_read_project_java_settings(tmp_path):
+    """자바 버전·-parameters 는 pluginManagement(전자정부 표준 pom)·java.version·IDE 설정에서도 읽는다."""
+    from shipkit import idebuild
+    pom = tmp_path / "pom.xml"
+
+    def read(body):
+        pom.write_text(f'<project xmlns="http://maven.apache.org/POM/4.0.0">{body}</project>', encoding="utf-8")
+        return idebuild.read_project(tmp_path)
+
+    def plugin(conf):
+        return f"<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration>{conf}</configuration></plugin></plugins>"
+
+    managed = "<build><pluginManagement>" + plugin("<source>1.8</source><target>1.8</target><encoding>UTF-8</encoding>") + "</pluginManagement>"
+    i = read(managed + "</build>")
+    assert (i.java, i.source, i.target, i.encoding, i.parameters) == (8, "1.8", "1.8", "UTF-8", False)
+    assert read(managed + plugin("<source>11</source>") + "</build>").source == "11"  # build/plugins 가 이긴다
+    i = read("<properties><java.version>17</java.version></properties><build><pluginManagement>"
+             + plugin("<release>${java.version}</release><parameters>true</parameters>") + "</pluginManagement></build>")
+    assert i.java == 17 and i.release == "17" and i.parameters
+    assert read("<build>" + plugin("<compilerArgs><arg>-parameters</arg></compilerArgs>") + "</build>").parameters
+    assert read("<properties><java.version>17</java.version></properties>").java == 17
+    assert read("").java == 0
+    (tmp_path / ".idea").mkdir()
+    (tmp_path / ".idea/misc.xml").write_text('<component languageLevel="JDK_1_8" project-jdk-name="1.8" />', encoding="utf-8")
+    assert read("").source == "1.8"
+    (tmp_path / ".settings").mkdir()
+    (tmp_path / ".settings/org.eclipse.jdt.core.prefs").write_text(
+        "eclipse.preferences.version=1\norg.eclipse.jdt.core.compiler.source=11\n", encoding="utf-8")
+    assert read("").java == 11
+
+
+def test_ide_build_javac_options(tmp_path):
+    """javac 옵션: 늘 -g, pom 에 있으면 -parameters, JDK 23 부터 -proc:full. JDK 8 에는 --release 를 쓰지 않는다. 버전이 달라 실패하면 안내."""
+    from shipkit import idebuild
+    p = _project(tmp_path, preset="maven")
+    (p.root / "src/main/java").mkdir(parents=True)
+    (p.root / "src/main/java/A.java").write_text("class A {}", encoding="utf-8")
+    (p.root / "pom.xml").write_text("<project><properties><maven.compiler.release>8</maven.compiler.release>"
+                                    "<maven.compiler.parameters>true</maven.compiler.parameters></properties></project>", encoding="utf-8")
+
+    def run(version, code):
+        home, seen, lines = _fake_java(tmp_path / ("jdk" + version), version=version), [], []
+        idebuild.run(p, lines.append, lambda args, cwd: (seen.append(args), (code, False))[1], lambda: [], home)
+        return seen[0], "".join(lines)
+
+    args, out = run("26.0.1", 1)
+    assert "-g" in args and "-parameters" in args and "-proc:full" in args and args[args.index("--release") + 1] == "8"
+    assert "프로젝트는 자바 8" in out and "JDK 26" in out and "Lombok" in out
+    args, out = run("1.8.0_301", 1)
+    assert "-g" in args and "-proc:full" not in args and "--release" not in args and args[args.index("-source") + 1] == "8"
+    assert "[안내]" not in out                                                         # 버전이 맞으면 소스의 오류다
+    assert "[안내]" not in run("17.0.2", 0)[1]
 
 
 def _jdk():
@@ -232,7 +320,7 @@ def test_ide_build(tmp_path, monkeypatch):
     assert r.ok and r.command.startswith("javac (소스 1개, WEB-INF/lib jar 1개)"), text
     assert (root / "target/classes/kr/co/x/Hello.class").is_file() and (root / "target/classes/conf/app.properties").read_text() == "k=v\n"
     assert calls == [1] and "의존성 경로를 Maven 에서 가져옵니다" in text and "리소스 1개를" in text and "-encoding UTF-8" in text
-    assert "-source 1.8 -target 1.8" in text and (root / "target" / idebuild.CLASSPATH_CACHE).is_file()
+    assert "-nowarn -g -source 1.8 -target 1.8" in text and (root / "target" / idebuild.CLASSPATH_CACHE).is_file()
     lines.clear()
     r = build.run_build(p, lines.append)                                            # pom 그대로 -> 의존성 경로는 지난번 것
     assert r.ok and calls == [1] and "의존성 경로 0개 (지난번 것" in "".join(lines)

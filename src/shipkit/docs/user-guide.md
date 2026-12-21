@@ -193,7 +193,7 @@ MR 없이 브랜치에 바로 커밋해 배포할 때 씁니다. **git 범위** 
 
 - Maven 프로젝트는 기본이 **IDE 식 빌드**입니다. IntelliJ 처럼 `pom.xml` 에 없는 `WEB-INF/lib` 의 jar 까지 넣어 javac 로 컴파일하므로, `mvn compile` 로는 실패하는 프로젝트도 IDE 에서 되던 그대로 됩니다(멀티모듈 제외).
 - [프로젝트 → 기본]의 **빌드 방식**을 **명령 실행**으로 바꾸거나 **빌드 명령**을 적으면 그 명령을 실행합니다. 비우면 프리셋 기본값(maven `mvn -DskipTests compile`, gradle `gradlew classes`, vite·vue-cli `npm run build`).
-- `mvn` 이 PATH 에 없으면 래퍼(`mvnw`), `MAVEN_HOME`, IntelliJ 에 딸린 Maven 순으로 찾고, `JAVA_HOME` 이 없거나 JDK 가 아니면(JRE) 설치된 JDK 중 `pom.xml` 의 자바 버전에 맞는 것을 찾아 씁니다. 무엇을 썼는지는 빌드 창 첫 부분에 보입니다. **취소**는 빌드를 자식 프로세스까지 끝냅니다.
+- `mvn` 이 PATH 에 없으면 래퍼(`mvnw`), `MAVEN_HOME`, IntelliJ 에 딸린 Maven 순으로 찾고, IDE 식 빌드는 `pom.xml`(없으면 이클립스·IntelliJ 설정)의 자바 버전과 같은 JDK 를 설치된 것 중에서 찾아 씁니다. `JAVA_HOME` 이 다른 버전이어도 됩니다. 다른 JDK 로 바꿔 썼으면 빌드 창 첫 부분에 보입니다. **취소**는 빌드를 자식 프로세스까지 끝냅니다.
 
 ## 4. 서버에 바로 반영
 
@@ -448,6 +448,7 @@ powershell -ExecutionPolicy Bypass -File .\shipkit.ps1 rollback
 | "MR 커밋이 로컬에 없음" | 점검 줄의 **pull 받기** 또는 직접 pull 한 뒤 다시 빌드. |
 | 스테이징된 파일이 안 보임 | IDE 에서 `git add` 했는지 확인하고 git 범위 탭의 **새로 고침**. |
 | 빌드: `javac 를 찾지 못했습니다` | JDK 가 설치돼 있지 않습니다(JRE 로는 빌드할 수 없음). JDK 를 설치하거나, 이미 있으면 환경 변수 `JAVA_HOME` 에 그 폴더(예: `C:\Program Files\Java\jdk1.8.0_301`)를 넣고 ShipKit 을 다시 켜세요. |
+| 빌드: `cannot find symbol` 이 `getXxx`·`setXxx`·`log` 에서 잔뜩 남 | Lombok 이 돌지 않은 것입니다. 대개 프로젝트와 다른 버전의 JDK 로 컴파일한 경우라, 빌드 창 끝의 [안내]에 나온 버전의 JDK 를 설치하고 다시 빌드하세요. |
 | 빌드: `'mvn' 을 찾지 못했습니다` | IntelliJ 에 딸린 Maven 은 자동으로 찾지만 이클립스에 딸린 것은 쓸 수 없습니다. Maven 을 설치하고 환경 변수 `MAVEN_HOME` 에 그 폴더를 넣은 뒤 ShipKit 을 다시 켜세요. |
 | 패키지가 안 만들어짐 | 확인 단계에 실패 항목이 있습니다. 필터 **실패**로 원인을 보고 고치거나, 빼고 만들기를 고릅니다. |
 | 서버 지문이 바뀌었다며 접속 안 됨 | 관리자에게 확인한 뒤 [서버 연결]의 **서버 지문 잊기**를 누르면 다음 접속 때 다시 묻습니다. |
